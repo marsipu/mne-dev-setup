@@ -36,20 +36,27 @@ The menu offers:
    - Development environment (default name `mnedev`, optional Python version): after creation you choose a Qt binding (PySide6, PyQt6, PySide2, PyQt5 or none), IPython is installed, and you go straight on to adding packages.
    - Normal environment with MNE from conda-forge (optional version, optionally only the core dependencies via `mne-base`).
    - If the environment already exists, you are asked before it is removed.
-3. **Add development packages.** Choose from the repositories found, for example `1 3 5-7`:
+3. **Reinstall an environment.** Deletes and recreates it with the same packages:
+   - the Python version (or another one, which you are asked for)
+   - MNE from conda-forge (for normal environments)
+   - the Qt binding and IPython
+   - all local and GitHub development packages
+
+   You see the list and confirm before anything is deleted. Other packages are only installed again if they are requirements of these. This also works for the environment that is active in your terminal.
+4. **Add development packages.** Choose from the repositories found, for example `1 3 5-7`:
    - repositories are installed with `pip install -e`;
    - `g` installs a version from GitHub;
    - `p` installs a repository from any other folder.
    If no Qt binding is installed yet, you are offered one.
-4. **Update development packages** (all, or the ones you choose):
+5. **Update development packages** (all, or the ones you choose):
    - Local repositories: `git fetch --all`, then merge the default branch of `upstream` (or `origin`) into the current branch, and reinstall in editable mode. Uncommitted changes are stashed and restored (`--autostash`). A merge with conflicts is aborted and reported.
    - GitHub installations: reinstalled from the same link, so they get the newest commit of the branch.
-5. **Remove development packages.** Uninstalls the ones you choose and, if you want, installs the stable version from PyPI instead.
-6. **Refresh** to the newest compatible package versions:
+6. **Remove development packages.** Uninstalls the ones you choose and, if you want, installs the stable version from PyPI instead.
+7. **Refresh** to the newest compatible package versions:
    - `conda update --all` for the conda packages (optional)
    - all pip- and uv-installed packages are upgraded in one run, so their versions fit each other. conda packages and GitHub installations keep their versions as constraints, and editable installations are reinstalled so their requirements are respected.
    - `pip check` reports remaining conflicts
-7. **Show the MNE system info.**
+8. **Show the MNE system info.**
 
 At the end, each action lists the packages that had problems.
 
@@ -102,7 +109,7 @@ mne_setup.bat update mnedev                   # Windows: update all development 
 bash mne_setup.sh add mnedev --projects ~/dev # Linux/macOS
 ```
 
-Actions: `create`, `add`, `update`, `remove`, `refresh`, `info`. Options: `--projects <folder>`, `--conda-root <folder>`, `--no-uv`. The environment is optional and asked for when left out. `mne_setup.bat --help` shows all options.
+Actions: `create`, `reinstall`, `add`, `update`, `remove`, `refresh`, `info`. Options: `--projects <folder>`, `--conda-root <folder>`, `--no-uv`. The environment is optional and asked for when left out. `mne_setup.bat --help` shows all options.
 
 ## Acknowledgement
 

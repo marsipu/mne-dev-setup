@@ -5,6 +5,7 @@ your conda installation and run this script with its Python. Without an action
 it shows a menu. The actions can also be run directly:
 
     mne_setup.py create [ENV]    Create a new environment
+    mne_setup.py reinstall [ENV] Recreate an environment with the same packages
     mne_setup.py add [ENV]       Install local repositories or GitHub versions
     mne_setup.py update [ENV]    Update all development packages
     mne_setup.py remove [ENV]    Switch development packages back to PyPI
@@ -297,6 +298,16 @@ class Conda:
         if self.mamba and ask_yes_no("mamba is available. Use mamba as solver?", True):
             return self.mamba
         return self.conda
+
+    @staticmethod
+    def run(solver, *args):
+        """Run a conda/mamba command independent of the shell's active environment."""
+        env = os.environ.copy()
+        # conda refuses to remove the "current" environment, which is the one
+        # activated in the shell that started the setup.
+        for var in ("CONDA_PREFIX", "CONDA_DEFAULT_ENV", "CONDA_PROMPT_MODIFIER"):
+            env.pop(var, None)
+        return run(solver + list(args), env=env)
 
 
 @dataclass
@@ -682,21 +693,21 @@ class Setup:
                               "Remove it and create it again?", False):
                 say("Environment creation cancelled.")
                 return
-            if not run(solver + ["env", "remove", "-n", name, "-y"]):
+            if not conda.run(solver, "env", "remove", "-p", existing, "-y"):
                 raise SetupError(f"Could not remove environment '{name}'.")
 
         if dev:
             python_version = ask("Specific Python version (leave empty for the latest)")
             python = f"python={python_version}" if python_version else "python"
-            ok = run(solver + ["create", "-n", name, "-y", python, "pip"])
+            ok = conda.run(solver, "create", "-n", name, "-y", python, "pip")
         else:
             mne_version = ask("Specific MNE version (leave empty for the latest)")
             core = ask_yes_no("Install only the core dependencies (mne-base)?", False)
             mne = "mne-base" if core else "mne"
             if mne_version:
                 mne += f"={mne_version}"
-            ok = run(solver + ["create", "-y", "--strict-channel-priority",
-                               "--channel=conda-forge", "-n", name, "python", "pip", mne])
+            ok = conda.run(solver, "create", "-y", "--strict-channel-priority",
+                           "--channel=conda-forge", "-n", name, "python", "pip", mne)
         conda.forget_envs()
         if not ok:
             raise SetupError(f"Could not create environment '{name}'.")
@@ -711,6 +722,77 @@ class Setup:
             self.add(interactive=True)
         else:
             self.env.sys_info()
+
+    def reinstall(self, requested=None, interactive=True):
+        env = self.require_environment(requested)
+        heading(f"Reinstall {env.name}")
+
+        # Collect what to restore before the environment is deleted.
+        installed = env.installed()
+        packages = env.dev_packages(installed)
+        qt_keys = {normalize(q) for q in QT_VARIANTS}
+        qt = [info["name"] for key, info in installed.items() if key in qt_keys]
+        ipython = "ipython" in installed
+        meta = env.prefix / "conda-meta"
+        conda_mne = next((m for m in ("mne-base", "mne") if any(meta.glob(f"{m}-[0-9]*.json"))),
+                         None)
+        current_python = output([env.python, "-c",
+                                 "import sys; print('%d.%d' % sys.version_info[:2])"])
+
+        say(f"{env.prefix} will be deleted and created again with:")
+        say(f"  Python {current_python or '(latest)'}")
+        if conda_mne:
+            say(f"  {conda_mne} from conda-forge")
+        if qt:
+            say(f"  Qt binding: {', '.join(qt)} (newest version)")
+        if ipython:
+            say("  IPython")
+        for pkg in packages:
+            missing = pkg.kind == "editable" and not Path(pkg.source).is_dir()
+            say(f"  {pkg.describe()}{'  (FOLDER NOT FOUND, will be skipped)' if missing else ''}")
+        say("Other packages are only installed again if they are requirements of these.")
+        python_version = ask("Python version (or 'latest')", current_python or "latest")
+        if not ask_yes_no(f"Delete and recreate {env.name} now?", False):
+            say("Reinstallation cancelled.")
+            return
+
+        solver = self.conda.choose_solver()
+        prefix = env.prefix
+        if not self.conda.run(solver, "env", "remove", "-p", prefix, "-y"):
+            raise SetupError(f"Could not remove {prefix}. Close programs that use it and "
+                             "try again.")
+        python = "python" if python_version == "latest" else f"python={python_version}"
+        if conda_mne:
+            ok = self.conda.run(solver, "create", "-y", "--strict-channel-priority",
+                                "--channel=conda-forge", "-p", prefix, python, "pip", conda_mne)
+        else:
+            ok = self.conda.run(solver, "create", "-y", "-p", prefix, python, "pip")
+        self.conda.forget_envs()
+        if not ok:
+            raise SetupError(f"Could not create {prefix} again.")
+        self.use_environment(prefix)
+        env = self.env
+
+        failed = []
+        for name in qt:
+            say(f"Installing {name}...")
+            if not env.pip("install", name):
+                failed.append(name)
+        self.qt_asked.add(env.prefix)
+        if ipython:
+            say("Installing IPython...")
+            env.pip("install", "ipython")
+        for pkg in packages:
+            heading(pkg.name)
+            if pkg.kind == "url":
+                if not install_from_url(env, pkg.source, pkg.name, {}):
+                    failed.append(f"{pkg.name} (install from GitHub)")
+            elif not Path(pkg.source).is_dir():
+                failed.append(f"{pkg.name} (folder not found: {pkg.source})")
+            elif not install_editable(env, Path(pkg.source), pkg.name):
+                failed.append(f"{pkg.name} (pip install)")
+        report(failed, f"{env.name} has been reinstalled successfully!")
+        env.sys_info()
 
     def add(self, requested=None, interactive=True):
         env = self.require_environment(requested)
@@ -835,7 +917,7 @@ class Setup:
         failed = []
         if ask_yes_no("Update the conda packages (conda update --all)?", True):
             solver = self.conda.choose_solver()
-            if not run(solver + ["update", "--all", "-y", "-p", env.prefix]):
+            if not self.conda.run(solver, "update", "--all", "-y", "-p", env.prefix):
                 failed.append("conda update")
         if not upgrade_pip_packages(env):
             say("pip could not find a compatible set of newer versions.")
@@ -863,6 +945,7 @@ class Setup:
         items = [
             ("Select an environment", self.select_environment),
             ("Create a new environment", self.create),
+            ("Reinstall an environment (recreate it with the same packages)", self.reinstall),
             ("Add development packages (local repositories or GitHub)", self.add),
             ("Update development packages", self.update),
             ("Remove development packages (back to the stable PyPI version)", self.remove),
@@ -889,7 +972,7 @@ class Setup:
                 say("\nCancelled.")
 
 
-ACTIONS = ["create", "add", "update", "remove", "refresh", "info"]
+ACTIONS = ["create", "reinstall", "add", "update", "remove", "refresh", "info"]
 
 
 def main(argv):
