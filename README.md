@@ -1,91 +1,105 @@
 # MNE Development Setup
 
-## Overview
+One script to create and maintain conda environments for MNE development on Windows, Linux and macOS. No configuration file is needed.
 
-These scripts provide a flexible way to set up MNE-Python development environments. The installation process is split into two phases:
+- **conda is found automatically.**
+- **Your repositories are found automatically.** Every Python project (with `pyproject.toml` or `setup.py`) is listed from two places: the folder you start the setup from, and the folder that contains `mne-dev-setup`. Each place's subfolders are included. You choose which ones to install.
+- **The environment remembers what you develop.** pip records each editable or GitHub installation, so updating and removing work from the environment itself.
 
-1. **Environment Creation**: Creates conda environments with basic packages
-2. **Package Installation**: Installs MNE and related packages in the activated environment
-
-## Configuration
-
-### paths.ini
-Edit the `paths.ini` file to configure your installation:
-
-```ini
-# Required path
-conda_root=C:/Users/user/miniconda3
-
-# Development package paths (optional - only for development installations)
-# Only define paths for packages you want to install in development mode
-# These should point to the root directory of each package (containing setup.py or pyproject.toml)
-
-mne_python_path=C:/Users/user/Code/mne-python
-mne_qt_browser_path=C:/Users/user/Code/mne-qt-browser
-mne_nodes_path=C:/Users/user/Code/mne-nodes
-# mne_connectivity_path=C:/Users/user/Code/mne-connectivity
-# mne_features_path=C:/Users/user/Code/mne-features
-```
-
-### Package Path Configuration
-- **Leave undefined**: If you don't want to install a particular package in development mode, simply don't define its path variable or comment it out with `#`
-- **Invalid paths**: If a path is defined but doesn't exist, the script will show a warning and skip that package
-- **Valid paths**: Only packages with valid paths will be installed in development mode with `pip install -e`
+The setup is written in Python (`mne_setup.py`). It runs with the Python of your conda installation, so nothing else needs to be installed. Environments are never activated: the script calls conda and each environment's own Python directly. This lets one run create an environment and install into it.
 
 ## Usage
-> **Note:** On a first time conda-installation, you need to create any environment with `conda create -n <env-name> once to accept terms and services.
 
-### Windows
+> **Note:** On a first-time conda installation, create any environment once with `conda create -n <env-name>` to accept the terms of service.
 
-1. **Create environment**: Run `create_mne_env.bat`
-2. **Install development packages**: Run or double-click `install_mne_dev.bat`. If no non-base environment is active, it prompts for an existing environment name or full path (default: `mnedev`) and activates it. Alternatively, run `install_mne_dev.bat <environment-name>`.
+Put `mne-dev-setup` next to your repositories, for example:
 
-The creation script initializes conda using `conda_root` in `paths.ini` and prompts for the environment to create. No environment needs to be activated beforehand. For a normal installation, choose the normal-installation option in the creation script.
+```text
+Code/
+├── mne-dev-setup/
+├── mne-python/
+├── mne-qt-browser/
+└── mne-bids/
+```
 
-### Linux/macOS
+Start the setup:
 
-These scripts initialize conda from `conda_root` in `paths.ini`; `bash -i` and a previously activated environment are not required:
+- Windows: double-click `mne_setup.bat`, or run it in a terminal.
+- Linux/macOS: run `bash mne_setup.sh` in a terminal. On Linux you can also make it executable (`chmod +x mne_setup.sh`) and choose **Run in Terminal** in your file manager.
 
-1. **Create environment**: Run `bash create_mne_env.sh` and enter the environment to create.
-2. **Install development packages**: Run `bash install_mne_dev.sh`. It reuses an active non-base environment or prompts for an existing environment name or full path (default: `mnedev`). Alternatively, run `bash install_mne_dev.sh <environment-name>`.
+To use repositories in another folder, start the launcher from that folder (for example `..\mne-dev-setup\mne_setup.bat`) or pass `--projects <folder>`.
 
-The installation scripts use the selected environment's Python for pip and pre-commit. Activation failures stop installation before any packages are changed. Both platforms read configuration beside the scripts, independent of the launch directory.
+The menu offers:
 
-**Warning:** The creation scripts remove an existing environment with the chosen name before recreating it. To install or update packages in an existing environment, use the installation or update scripts instead.
+1. **Select an environment.** Enter its number, name or full path. If an environment is already active, it is selected at the start. The conda base environment is never changed.
+2. **Create a new environment.**
+   - Development environment (default name `mnedev`, optional Python version): after creation you choose a Qt binding (PySide6, PyQt6, PySide2, PyQt5 or none), IPython is installed, and you go straight on to adding packages.
+   - Normal environment with MNE from conda-forge (optional version, optionally only the core dependencies via `mne-base`).
+   - If the environment already exists, you are asked before it is removed.
+3. **Add development packages.** Choose from the repositories found, for example `1 3 5-7`:
+   - repositories are installed with `pip install -e`;
+   - `g` installs a version from GitHub;
+   - `p` installs a repository from any other folder.
+   If no Qt binding is installed yet, you are offered one.
+4. **Update development packages** (all, or the ones you choose):
+   - Local repositories: `git fetch --all`, then merge the default branch of `upstream` (or `origin`) into the current branch, and reinstall in editable mode. Uncommitted changes are stashed and restored (`--autostash`). A merge with conflicts is aborted and reported.
+   - GitHub installations: reinstalled from the same link, so they get the newest commit of the branch.
+5. **Remove development packages.** Uninstalls the ones you choose and, if you want, installs the stable version from PyPI instead.
+6. **Refresh** to the newest compatible package versions:
+   - `conda update --all` for the conda packages (optional)
+   - all pip-installed packages are upgraded in one pip run, so their versions fit each other. conda packages and GitHub installations keep their versions as constraints, and editable installations are reinstalled so their requirements are respected.
+   - `pip check` reports remaining conflicts
+7. **Show the MNE system info.**
 
-### Updating development repositories
+At the end, each action lists the packages that had problems.
 
-To update all repositories from `paths.ini` and renew their editable installations:
-- Windows: Run `update_mne_dev.bat`. It reuses an active non-base conda environment; otherwise it prompts for an environment name or full path (default: `mnedev`) and activates it using `conda_root` from `paths.ini`. You can also select an environment explicitly with `update_mne_dev.bat my-environment`. Activation failures stop the update before any repositories are changed. Editable installations use that environment's Python.
-- Linux/macOS: Run `bash update_mne_dev.sh`. Like the Windows updater, it reuses an active non-base environment or prompts for an environment name or full path (default: `mnedev`). It initializes conda from `conda_root/etc/profile.d/conda.sh`, so `bash -i` is not required for this script. You can also pass an environment explicitly: `bash update_mne_dev.sh my-environment`. Activation failures stop the update before any repositories are changed, and editable installations use the selected environment's Python.
+### GitHub links
 
-**Launching by double-click:**
-- Windows: Double-click `update_mne_dev.bat`. The console prompts for the environment when needed and stays open at the end.
-- Linux: Mark `update_mne_dev.sh` as executable (`chmod +x update_mne_dev.sh`) and select **Run in Terminal** if your file manager supports it. Opening it in an editor will not run it.
-- macOS: `.sh` files do not reliably launch in Terminal on double-click. Run `bash update_mne_dev.sh` from Terminal instead.
+- `https://github.com/owner/repo`: default branch
+- `https://github.com/owner/repo/tree/<branch>`: a branch or tag
+- `https://github.com/owner/repo/commit/<sha>`: a commit
+- `https://github.com/owner/repo/pull/<number>`: a pull request
+- anything starting with `git+` is passed to pip unchanged, e.g. `git+ssh://git@github.com/owner/repo.git@branch`
 
-The same launch behavior applies to the creation and installation scripts: Windows batch files open a console and pause at the end; Linux shell scripts need **Run in Terminal**, and macOS shell scripts should be run from Terminal.
+### Extras
 
-Shell scripts need terminal input for interactive prompts; they do not create a terminal window themselves. For the installation and update scripts, passing an environment as the first argument skips the environment-selection prompt (the installer still prompts for Qt preferences). Shell configuration values containing spaces must be quoted, for example `conda_root="/home/user/My Conda"`.
+Known packages are installed with the extras below; other projects are installed without extras.
 
-For each repository the script:
-1. Fetches all remotes (`git fetch --all --prune`)
-2. Merges the default branch of the `upstream` remote (or `origin` if there is no `upstream`) into the currently checked-out branch. Uncommitted changes are stashed and restored automatically (`--autostash`). If a merge conflict occurs, the merge is aborted and reported.
-3. Reinstalls the package in editable mode (`pip install -e .[extras]`) with the same extras as the development installation
+| Package | Extras |
+| --- | --- |
+| mne (mne-python) | `full-no-qt,test,doc` (+ pre-commit hooks) |
+| mne-qt-browser | `opengl,tests` |
+| mne-bids | `full,test,doc` |
+| mne-bids-pipeline | `full,test,doc` |
+| mne-connectivity | `test,doc` |
+| mne-features | `test,doc` |
+| mne-nodes | `test,docs` (+ pre-commit hooks) |
 
-At the end, the script lists any repositories that had problems.
+To change them, edit `EXTRAS` at the top of `mne_setup.py`.
 
-## Development Package Details
+### How conda is found
 
-### Supported Packages
-- **mne-python**: Core MNE library with `[full-no-qt,test,doc]` extras
-- **mne-qt-browser**: GUI browser with `[opengl,tests]` extras
-- **mne-connectivity**: Connectivity analysis with `[test,docs]` extras
-- **mne-features**: Feature extraction with `[test,docs]` extras
-- **mne-nodes**: Node-based processing with `[test,docs]` extras
+The launchers check, in this order:
 
-### Pre-commit Hooks
-For packages that support it, pre-commit hooks are automatically installed to ensure code quality.
+1. the `MNE_SETUP_CONDA_ROOT` environment variable, to choose an installation yourself
+2. `CONDA_EXE`, set when conda is initialized in the terminal
+3. `conda` on `PATH`
+4. `~/.conda/environments.txt`, conda's own list of environments, which includes the base installation
+5. the default installation folders of Miniforge, Miniconda, Anaconda and Mambaforge (in the home folder, `%LOCALAPPDATA%`, `%ProgramData%`, `C:\`, `/opt`, `/usr/local`, `~/opt` and Homebrew)
+
+If all of these fail, the launcher asks for the folder.
+
+### Command line
+
+All actions can be started without the menu:
+
+```shell
+mne_setup.bat update mnedev                   # Windows: update all development packages
+bash mne_setup.sh add mnedev --projects ~/dev # Linux/macOS
+```
+
+Actions: `create`, `add`, `update`, `remove`, `refresh`, `info`. The environment is optional and asked for when left out. `mne_setup.bat --help` shows all options.
 
 ## Acknowledgement
-This script was created and modified with help from GitHub Copilot in Agent Mode.
+
+This script was created and modified with help from GitHub Copilot in Agent Mode and Claude Code.
