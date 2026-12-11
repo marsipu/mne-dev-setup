@@ -313,13 +313,14 @@ class DevPackage:
 class Environment:
     """A conda environment, used without activating it."""
 
-    def __init__(self, prefix):
+    def __init__(self, prefix, use_uv=True):
         self.prefix = Path(prefix)
         self.name = self.prefix.name
         self.python = self.prefix / ("python.exe" if IS_WINDOWS else "bin/python")
         if not self.python.exists():
             raise SetupError(f"No Python found in environment {self.prefix}.")
         self.env = self._activated_environ()
+        self._uv = None if use_uv else False  # None: not checked yet
 
     def _activated_environ(self):
         """Environment variables equivalent to an activated environment."""
@@ -339,10 +340,32 @@ class Environment:
     def python_run(self, args, cwd=None, quiet=False):
         return run([self.python] + list(args), cwd=cwd, env=self.env, quiet=quiet)
 
-    def pip(self, *args, cwd=None):
-        # Run pip outside the repositories by default, so that pip does not
-        # mistake a local folder (like "mne") for the requested package.
+    def has_uv(self):
+        """Make uv available in the environment, return False to use pip."""
+        if self._uv is None:
+            self._uv = self.python_run(["-c", "import uv"], quiet=True)
+            if not self._uv:
+                say("Installing uv into the environment for faster installations...")
+                self._uv = self.pip_only("install", "uv")
+                if not self._uv:
+                    say("Warning: uv could not be installed, using pip instead.")
+        return self._uv
+
+    def pip_only(self, *args, cwd=None):
+        """Run pip itself, never uv."""
+        # Run outside the repositories by default, so that a local folder
+        # (like "mne") is not mistaken for the requested package.
         return self.python_run(["-m", "pip", *args], cwd=cwd or tempfile.gettempdir())
+
+    def pip(self, *args, cwd=None):
+        """Run a pip command, with uv ("uv pip ...") when it is available."""
+        if not self.has_uv():
+            return self.pip_only(*args, cwd=cwd)
+        command, *rest = args
+        if command == "uninstall":
+            rest = [a for a in rest if a != "-y"]  # uv does not ask
+        return self.python_run(["-m", "uv", "pip", command, "--python", self.python, *rest],
+                               cwd=cwd or tempfile.gettempdir())
 
     def installed(self):
         """Return {normalized name: info} for the installed Python packages."""
@@ -553,14 +576,19 @@ def upgrade_pip_packages(env):
             continue
         if direct:
             kept.append(info["name"])
-        elif info["installer"] == "pip":
-            upgrade.append(info["name"])
+        elif info["installer"] in ("pip", "uv"):
+            # uv cannot replace itself while it runs (on Windows), see below.
+            if normalize(info["name"]) != "uv":
+                upgrade.append(info["name"])
             continue
         if valid_version(info["version"]):
             constraints.append(f"{info['name']}=={info['version']}")
 
     if kept:
         say("Keeping packages installed from a URL: " + ", ".join(sorted(kept)))
+    if env.has_uv():
+        say("Upgrading uv...")
+        env.pip_only("install", "--upgrade", "uv")
     if not upgrade and not editables:
         say("No pip-installed packages found.")
         return True
@@ -591,7 +619,8 @@ def report(failed, success_message):
 # --------------------------------------------------------------------------- #
 
 class Setup:
-    def __init__(self, conda, project_folders):
+    def __init__(self, conda, project_folders, use_uv=True):
+        self.use_uv = use_uv
         self.conda = conda
         self.project_folders = project_folders
         self.projects = discover_projects(project_folders)
@@ -601,7 +630,7 @@ class Setup:
     # Environment selection ---------------------------------------------------
 
     def use_environment(self, prefix):
-        self.env = Environment(prefix)
+        self.env = Environment(prefix, self.use_uv)
         say(f"Environment: {self.env.name} ({self.env.prefix})")
 
     def select_environment(self, requested=None):
@@ -825,6 +854,7 @@ class Setup:
     def menu(self):
         say(f"MNE development setup {read_version()}")
         say(f"conda:    {self.conda.root}")
+        say(f"installer: {'uv (pip as fallback)' if self.use_uv else 'pip'}")
         say(f"projects: {', '.join(str(f) for f in self.project_folders)} "
             f"({len(self.projects)} Python projects found)")
         default = os.environ.get("CONDA_DEFAULT_ENV", "")
@@ -872,6 +902,8 @@ def main(argv):
                         help="action to run; without one, a menu is shown")
     parser.add_argument("env", nargs="?", help="environment name or path")
     parser.add_argument("--conda-root", type=Path, help="conda installation to use")
+    parser.add_argument("--no-uv", action="store_true",
+                        help="install with pip instead of uv")
     parser.add_argument("--projects", type=Path, action="append",
                         help="folder with local repositories (can be given several times)")
     args = parser.parse_args(argv)
@@ -879,7 +911,7 @@ def main(argv):
         conda = Conda(args.conda_root or find_conda_root())
         folders = [p.expanduser().resolve() for p in args.projects] if args.projects \
             else default_project_folders()
-        setup = Setup(conda, folders)
+        setup = Setup(conda, folders, use_uv=not args.no_uv)
         if args.action is None:
             setup.menu()
         elif args.action == "create":

@@ -47,11 +47,15 @@ The menu offers:
 5. **Remove development packages.** Uninstalls the ones you choose and, if you want, installs the stable version from PyPI instead.
 6. **Refresh** to the newest compatible package versions:
    - `conda update --all` for the conda packages (optional)
-   - all pip-installed packages are upgraded in one pip run, so their versions fit each other. conda packages and GitHub installations keep their versions as constraints, and editable installations are reinstalled so their requirements are respected.
+   - all pip- and uv-installed packages are upgraded in one run, so their versions fit each other. conda packages and GitHub installations keep their versions as constraints, and editable installations are reinstalled so their requirements are respected.
    - `pip check` reports remaining conflicts
 7. **Show the MNE system info.**
 
 At the end, each action lists the packages that had problems.
+
+### Faster installations with uv
+
+Packages are installed with [uv](https://docs.astral.sh/uv/) (`uv pip ...`), which is much faster than pip. On the first installation into an environment, uv itself is installed there with pip. If that fails, the setup falls back to pip. Pass `--no-uv` to always use pip.
 
 ### GitHub links
 
@@ -98,7 +102,7 @@ mne_setup.bat update mnedev                   # Windows: update all development 
 bash mne_setup.sh add mnedev --projects ~/dev # Linux/macOS
 ```
 
-Actions: `create`, `add`, `update`, `remove`, `refresh`, `info`. The environment is optional and asked for when left out. `mne_setup.bat --help` shows all options.
+Actions: `create`, `add`, `update`, `remove`, `refresh`, `info`. Options: `--projects <folder>`, `--conda-root <folder>`, `--no-uv`. The environment is optional and asked for when left out. `mne_setup.bat --help` shows all options.
 
 ## Acknowledgement
 
