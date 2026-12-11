@@ -25,21 +25,33 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    tomllib = None
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 IS_WINDOWS = os.name == "nt"
 DEFAULT_DEV_ENV = "mnedev"
 INSPECT_MARKER = "MNE_SETUP_INSPECT:"
 QT_VARIANTS = ["PySide6", "PyQt6", "PySide2", "PyQt5"]
+# Development environments are created from this file, as in the MNE contributor guide.
+ENVIRONMENT_YML_URL = ("https://raw.githubusercontent.com/mne-tools/mne-python/main/"
+                       "environment.yml")
 
-# Extras for the editable installation of known packages (by distribution name).
+# Extras and dependency groups for the editable installation of known packages
+# (by distribution name). Each name is installed as an extra or as a dependency
+# group (--group), depending on which of the two the project's pyproject.toml
+# defines.
 EXTRAS = {
     "mne": "full-no-qt,test,doc",
     "mne-qt-browser": "opengl,tests",
     "mne-bids": "full,test,doc",
-    "mne-bids-pipeline": "full,test,doc",
+    "mne-bids-pipeline": "dev,docs",
     "mne-connectivity": "test,doc",
     "mne-features": "test,doc",
     "mne-nodes": "test,docs",
@@ -466,22 +478,98 @@ def dist_name_from_url(spec):
     return REPO_TO_DIST.get(repo, repo)
 
 
+@dataclass
+class EnvironmentSpec:
+    """The contents of a conda environment file (environment.yml)."""
+    channels: list
+    conda: list  # conda package specs
+    pip: list  # pip requirements
+
+    @classmethod
+    def parse(cls, text):
+        try:
+            from ruamel.yaml import YAML  # a dependency of conda itself
+        except ImportError:
+            raise SetupError("Reading environment.yml needs ruamel.yaml, which comes with "
+                             "conda. Run the setup with the Python of your conda "
+                             "installation.") from None
+        try:
+            data = YAML(typ="safe").load(text) or {}
+        except Exception as err:
+            raise SetupError(f"Could not read environment.yml: {err}") from None
+        conda, pip = [], []
+        for dep in data.get("dependencies") or []:
+            if isinstance(dep, dict):
+                pip += [str(req) for req in dep.get("pip") or []]
+            else:
+                conda.append(str(dep))
+        channels = [str(c) for c in data.get("channels") or [] if c != "nodefaults"]
+        return cls(channels or ["conda-forge"], conda, pip)
+
+    def set_python(self, version):
+        """Require the given Python version instead of the file's."""
+        is_python = [re.fullmatch(r"python(\s*[<>=!~].*)?", spec.strip()) is not None
+                     for spec in self.conda]
+        self.conda = [s for s, py in zip(self.conda, is_python) if not py]
+        self.conda.insert(0, f"python={version}")
+
+
 # --------------------------------------------------------------------------- #
 # Installation steps
 # --------------------------------------------------------------------------- #
 
+def split_extras_and_groups(path, name, wanted):
+    """Split the wanted names into extras and dependency groups of the project."""
+    pyproject = Path(path) / "pyproject.toml"
+    if not pyproject.is_file():
+        return wanted, []
+    if tomllib is None:
+        say("Warning: dependency groups need Python 3.11 or newer to run the setup; "
+            f"installing {', '.join(wanted)} as extras.")
+        return wanted, []
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        say(f"Warning: could not read {pyproject} ({err}); "
+            f"installing {', '.join(wanted)} as extras.")
+        return wanted, []
+    project = data.get("project", {})
+    groups_defined = {normalize(g) for g in data.get("dependency-groups", {})}
+    groups = [w for w in wanted if normalize(w) in groups_defined]
+    if not project or "optional-dependencies" in project.get("dynamic", []):
+        # The extras are not listed in pyproject.toml: try the rest as extras.
+        return [w for w in wanted if w not in groups], groups
+    extras_defined = {normalize(e) for e in project.get("optional-dependencies", {})}
+    extras = [w for w in wanted if normalize(w) in extras_defined]
+    groups = [w for w in groups if w not in extras]
+    unknown = [w for w in wanted if w not in extras and w not in groups]
+    if unknown:
+        say(f"Note: {name} has no extra or dependency group named {', '.join(unknown)}, "
+            "skipping it.")
+    return extras, groups
+
+
+def editable_install_args(path, name):
+    """pip arguments for an editable installation with the configured extras and groups."""
+    wanted = [w for w in EXTRAS.get(normalize(name), "").split(",") if w]
+    extras, groups = split_extras_and_groups(path, name, wanted) if wanted else ([], [])
+    args = ["install", "-e", f".[{','.join(extras)}]" if extras else "."]
+    for group in groups:
+        args += ["--group", group]
+    return args
+
+
 def install_editable(env, path, name):
     key = normalize(name)
-    extras = EXTRAS.get(key, "")
     say(f"Installing {name} in editable mode from {path}...")
     if key in UNINSTALL_FIRST:
         env.pip("uninstall", "-y", name)
-    if not env.pip("install", "-e", f".[{extras}]" if extras else ".", cwd=path):
+    if not env.pip(*editable_install_args(path, name), cwd=path):
         return False
     if key in PRE_COMMIT:
         say(f"Installing pre-commit hooks for {name}...")
         env.pip("install", "pre-commit")
-        env.python_run(["-m", "pre_commit", "install"], cwd=path)
+        env.python_run(["-m", "pre_commit", "install", "--install-hooks"], cwd=path)
     return True
 
 
@@ -570,6 +658,23 @@ def valid_version(version):
     except InvalidVersion:
         return False
     return True
+
+
+def conda_constraints(installed):
+    """pip constraints that keep the conda-installed packages at their versions."""
+    return [f"{info['name']}=={info['version']}" for info in installed.values()
+            if info["installer"] == "conda" and valid_version(info["version"])]
+
+
+def conda_packages_providing(env, name):
+    """The conda packages in the environment that install the given distribution.
+
+    conda-forge splits some packages into NAME (all dependencies) and NAME-base
+    (the package itself), like mne and mne-base.
+    """
+    meta = env.prefix / "conda-meta"
+    key = normalize(name)
+    return [c for c in (key, f"{key}-base") if any(meta.glob(f"{c}-[0-9]*.json"))]
 
 
 def upgrade_pip_packages(env):
@@ -678,6 +783,124 @@ class Setup:
         for i, pkg in enumerate(packages, 1):
             say(f"  {i}) {pkg.describe()}")
 
+    # Environment creation ----------------------------------------------------
+
+    def mne_environment_yml(self):
+        """Return the text of mne-python's environment.yml."""
+        try:
+            with urllib.request.urlopen(ENVIRONMENT_YML_URL, timeout=30) as response:
+                text = response.read().decode("utf-8")
+            say(f"Using {ENVIRONMENT_YML_URL}")
+            return text
+        except (OSError, ValueError) as err:
+            error = err
+        local = next((p.path / "environment.yml" for p in self.projects
+                      if normalize(p.name) == "mne" and (p.path / "environment.yml").is_file()),
+                     None)
+        if local is None:
+            raise SetupError(f"Could not download {ENVIRONMENT_YML_URL} ({error}), and no "
+                             "local mne-python repository with an environment.yml was found.")
+        say(f"Could not download {ENVIRONMENT_YML_URL} ({error}), using {local}")
+        return local.read_text(encoding="utf-8")
+
+    def dev_environment_spec(self, python_version=""):
+        """Read mne-python's environment.yml, with the Python version if one is given.
+
+        Without a version, conda chooses the newest Python that all of MNE's
+        dependencies support.
+        """
+        spec = EnvironmentSpec.parse(self.mne_environment_yml())
+        if python_version:
+            spec.set_python(python_version)
+        return spec
+
+    def create_from_spec(self, solver, location, spec):
+        """Create a conda environment with the conda packages of an environment file.
+
+        location is ["-n", name] or ["-p", prefix]. "conda env create" is not
+        used: it always adds the configured channels (like "defaults", which
+        needs its terms of service accepted), while the MNE installation guide
+        uses only conda-forge with strict channel priority.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_file = Path(tmp) / "conda-packages.txt"
+            spec_file.write_text("\n".join(spec.conda) + "\n", encoding="utf-8")
+            channels = [f"--channel={channel}" for channel in spec.channels]
+            return self.conda.run(solver, "create", "-y", "--override-channels",
+                                  "--strict-channel-priority", *channels, *location,
+                                  "--file", spec_file)
+
+    def install_pip_part(self, spec):
+        """Install the pip packages of an environment file.
+
+        The conda packages keep their versions (as constraints), so pip never
+        replaces them. If the requirements do not fit together, each one is
+        installed on its own. Returns the requirements that failed.
+        """
+        if not spec.pip:
+            return []
+        say("Installing the pip packages of environment.yml...")
+        env = self.env
+        with tempfile.TemporaryDirectory() as tmp:
+            constraints = Path(tmp) / "conda-constraints.txt"
+            constraints.write_text("\n".join(conda_constraints(env.installed())) + "\n",
+                                   encoding="utf-8")
+            requirements = Path(tmp) / "requirements.txt"
+            requirements.write_text("\n".join(spec.pip) + "\n", encoding="utf-8")
+            if env.pip("install", "-c", constraints, "-r", requirements, cwd=tmp):
+                return []
+            say("The pip packages do not fit together with the conda packages; "
+                "installing them one by one...")
+            return [req for req in spec.pip
+                    if not env.pip("install", "-c", constraints, req, cwd=tmp)]
+
+    def remove_conda_copy(self, name):
+        """Remove the conda installation of a package that is installed in editable mode.
+
+        Like "conda remove --force mne-base" in the MNE contributor guide: only
+        the package itself is removed, its dependencies stay. Otherwise conda's
+        records would still list it, and a later conda command could install it
+        again over the editable installation and hide it.
+        """
+        names = conda_packages_providing(self.env, name)
+        if not names:
+            return True
+        say(f"Removing {', '.join(names)} installed by conda, "
+            "which the editable installation replaces...")
+        return self.conda.run(self.conda.conda, "remove", "--force", "-y",
+                              "-p", self.env.prefix, "--override-channels",
+                              "--channel=conda-forge", *names)
+
+    def install_dev_package(self, path, name):
+        """Install a local repository in editable mode, return False if that failed."""
+        if not self.remove_conda_copy(name):
+            say(f"Warning: could not remove the conda installation of {name}.")
+        return install_editable(self.env, path, name)
+
+    def install_qt_and_ipython(self, qt=None, ipython=True):
+        """Install a Qt binding and IPython unless the environment has them.
+
+        qt: the Qt bindings to install, or None to offer a choice when none is installed.
+        Returns the names of the packages that failed.
+        """
+        env = self.env
+        installed = env.installed()
+        failed = []
+        if qt is None:
+            if not any(normalize(q) in installed for q in QT_VARIANTS) and not install_qt(env):
+                failed.append("Qt")
+        for name in qt or []:
+            if normalize(name) not in installed:
+                say(f"Installing {name}...")
+                if not env.pip("install", name):
+                    failed.append(name)
+        self.qt_asked.add(env.prefix)
+        if ipython and "ipython" not in installed:
+            say("Installing IPython...")
+            if not env.pip("install", "ipython"):
+                failed.append("ipython")
+        return failed
+
     # Actions -----------------------------------------------------------------
 
     def create(self, requested=None):
@@ -688,26 +911,31 @@ class Setup:
         name = requested or ask("Environment name", DEFAULT_DEV_ENV if dev else "mne")
 
         existing = conda.find_env(name)
-        if existing:
-            if not ask_yes_no(f"Environment '{name}' already exists at {existing}. "
-                              "Remove it and create it again?", False):
-                say("Environment creation cancelled.")
-                return
-            if not conda.run(solver, "env", "remove", "-p", existing, "-y"):
-                raise SetupError(f"Could not remove environment '{name}'.")
+        if existing and not ask_yes_no(f"Environment '{name}' already exists at {existing}. "
+                                       "Remove it and create it again?", False):
+            say("Environment creation cancelled.")
+            return
 
         if dev:
-            python_version = ask("Specific Python version (leave empty for the latest)")
-            python = f"python={python_version}" if python_version else "python"
-            ok = conda.run(solver, "create", "-n", name, "-y", python, "pip")
+            say("The environment is created from mne-python's environment.yml, "
+                "as in the MNE contributor guide.")
+            python_version = ask("Specific Python version "
+                                 "(leave empty for the newest one MNE supports)")
+            env_spec = self.dev_environment_spec(python_version)
         else:
             mne_version = ask("Specific MNE version (leave empty for the latest)")
             core = ask_yes_no("Install only the core dependencies (mne-base)?", False)
             mne = "mne-base" if core else "mne"
             if mne_version:
                 mne += f"={mne_version}"
+
+        if existing and not conda.run(solver, "env", "remove", "-p", existing, "-y"):
+            raise SetupError(f"Could not remove environment '{name}'.")
+        if dev:
+            ok = self.create_from_spec(solver, ["-n", name], env_spec)
+        else:
             ok = conda.run(solver, "create", "-y", "--strict-channel-priority",
-                           "--channel=conda-forge", "-n", name, "python", "pip", mne)
+                           "--channel=conda-forge", "-n", name, "pip", mne)
         conda.forget_envs()
         if not ok:
             raise SetupError(f"Could not create environment '{name}'.")
@@ -715,10 +943,11 @@ class Setup:
         self.use_environment(conda.find_env(name))
 
         if dev:
-            install_qt(self.env)
-            self.qt_asked.add(self.env.prefix)
-            say("Installing IPython...")
-            self.env.pip("install", "ipython")
+            pip_failed = self.install_pip_part(env_spec)
+            if pip_failed:
+                say("Warning: these pip packages of environment.yml do not fit the conda "
+                    f"packages and were skipped: {', '.join(pip_failed)}")
+            self.install_qt_and_ipython()
             self.add(interactive=True)
         else:
             self.env.sys_info()
@@ -740,9 +969,11 @@ class Setup:
                                  "import sys; print('%d.%d' % sys.version_info[:2])"])
 
         say(f"{env.prefix} will be deleted and created again with:")
-        say(f"  Python {current_python or '(latest)'}")
+        say(f"  Python (currently {current_python or 'unknown'})")
         if conda_mne:
             say(f"  {conda_mne} from conda-forge")
+        else:
+            say("  the packages of mne-python's environment.yml (MNE contributor guide)")
         if qt:
             say(f"  Qt binding: {', '.join(qt)} (newest version)")
         if ipython:
@@ -751,22 +982,25 @@ class Setup:
             missing = pkg.kind == "editable" and not Path(pkg.source).is_dir()
             say(f"  {pkg.describe()}{'  (FOLDER NOT FOUND, will be skipped)' if missing else ''}")
         say("Other packages are only installed again if they are requirements of these.")
-        python_version = ask("Python version (or 'latest')", current_python or "latest")
+        python_version = ask("Python version ('auto': the newest one MNE supports)", "auto")
+        if python_version == "auto":
+            python_version = ""
         if not ask_yes_no(f"Delete and recreate {env.name} now?", False):
             say("Reinstallation cancelled.")
             return
 
+        env_spec = None if conda_mne else self.dev_environment_spec(python_version)
         solver = self.conda.choose_solver()
         prefix = env.prefix
         if not self.conda.run(solver, "env", "remove", "-p", prefix, "-y"):
             raise SetupError(f"Could not remove {prefix}. Close programs that use it and "
                              "try again.")
-        python = "python" if python_version == "latest" else f"python={python_version}"
         if conda_mne:
+            python = [f"python={python_version}"] if python_version else []
             ok = self.conda.run(solver, "create", "-y", "--strict-channel-priority",
-                                "--channel=conda-forge", "-p", prefix, python, "pip", conda_mne)
+                                "--channel=conda-forge", "-p", prefix, *python, "pip", conda_mne)
         else:
-            ok = self.conda.run(solver, "create", "-y", "-p", prefix, python, "pip")
+            ok = self.create_from_spec(solver, ["-p", prefix], env_spec)
         self.conda.forget_envs()
         if not ok:
             raise SetupError(f"Could not create {prefix} again.")
@@ -774,14 +1008,10 @@ class Setup:
         env = self.env
 
         failed = []
-        for name in qt:
-            say(f"Installing {name}...")
-            if not env.pip("install", name):
-                failed.append(name)
-        self.qt_asked.add(env.prefix)
-        if ipython:
-            say("Installing IPython...")
-            env.pip("install", "ipython")
+        if env_spec:
+            failed += [f"{req} (from environment.yml, does not fit the conda packages)"
+                       for req in self.install_pip_part(env_spec)]
+        failed += self.install_qt_and_ipython(qt, ipython)
         for pkg in packages:
             heading(pkg.name)
             if pkg.kind == "url":
@@ -789,7 +1019,7 @@ class Setup:
                     failed.append(f"{pkg.name} (install from GitHub)")
             elif not Path(pkg.source).is_dir():
                 failed.append(f"{pkg.name} (folder not found: {pkg.source})")
-            elif not install_editable(env, Path(pkg.source), pkg.name):
+            elif not self.install_dev_package(Path(pkg.source), pkg.name):
                 failed.append(f"{pkg.name} (pip install)")
         report(failed, f"{env.name} has been reinstalled successfully!")
         env.sys_info()
@@ -828,7 +1058,7 @@ class Setup:
         for i in indices:
             project = self.projects[i]
             heading(project.name)
-            if not install_editable(env, project.path, project.name):
+            if not self.install_dev_package(project.path, project.name):
                 failed.append(f"{project.name} (pip install)")
         if "p" in tokens:
             path = Path(ask("Path of the local repository")).expanduser().resolve()
@@ -837,7 +1067,7 @@ class Setup:
             else:
                 name = project_name(path)
                 heading(name)
-                if not install_editable(env, path, name):
+                if not self.install_dev_package(path, name):
                     failed.append(f"{name} (pip install)")
         if "g" in tokens:
             url = ask("GitHub link (e.g. https://github.com/mne-tools/mne-python/tree/main)")
@@ -879,8 +1109,9 @@ class Setup:
                 continue
             update_repository(pkg.name, path, failed)
             say(f"Renewing the editable installation of {pkg.name}...")
-            extras = EXTRAS.get(normalize(pkg.name), "")
-            if not env.pip("install", "-e", f".[{extras}]" if extras else ".", cwd=path):
+            if not self.remove_conda_copy(pkg.name):
+                say(f"Warning: could not remove the conda installation of {pkg.name}.")
+            if not env.pip(*editable_install_args(path, pkg.name), cwd=path):
                 failed.append(f"{pkg.name} (pip install)")
         report(failed, "Packages updated successfully!")
         env.sys_info()
