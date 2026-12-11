@@ -6,6 +6,7 @@ it shows a menu. The actions can also be run directly:
 
     mne_setup.py create [ENV]    Create a new environment
     mne_setup.py reinstall [ENV] Recreate an environment with the same packages
+    mne_setup.py delete [ENV]    Delete environments (several at once)
     mne_setup.py add [ENV]       Install local repositories or GitHub versions
     mne_setup.py update [ENV]    Update all development packages
     mne_setup.py remove [ENV]    Switch development packages back to PyPI
@@ -22,6 +23,7 @@ import configparser
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -344,6 +346,7 @@ class Environment:
             raise SetupError(f"No Python found in environment {self.prefix}.")
         self.env = self._activated_environ()
         self._uv = None if use_uv else False  # None: not checked yet
+        self._metadata_checked = False
 
     def _activated_environ(self):
         """Environment variables equivalent to an activated environment."""
@@ -380,15 +383,85 @@ class Environment:
         # (like "mne") is not mistaken for the requested package.
         return self.python_run(["-m", "pip", *args], cwd=cwd or tempfile.gettempdir())
 
-    def pip(self, *args, cwd=None):
-        """Run a pip command, with uv ("uv pip ...") when it is available."""
-        if not self.has_uv():
-            return self.pip_only(*args, cwd=cwd)
+    def site_packages(self):
+        if IS_WINDOWS:
+            return [self.prefix / "Lib" / "site-packages"]
+        return sorted(self.prefix.glob("lib/python*/site-packages"))
+
+    def remove_duplicate_conda_metadata(self):
+        """Delete .egg-info entries that duplicate a conda package's .dist-info.
+
+        Some conda-forge packages (like vtk-base) install both for the same
+        version. uv then ignores the installed version ("multiple distributions
+        found") and tries to replace it with a PyPI wheel, which fails because
+        conda packages without a RECORD file cannot be uninstalled. Only
+        metadata of the same version is deleted, never package code.
+        """
+        def key(path):
+            name, _, rest = path.stem.partition("-")
+            return normalize(name), rest.split("-")[0]
+
+        for site in self.site_packages():
+            conda_dists = {key(d) for d in site.glob("*.dist-info")
+                           if (d / "INSTALLER").is_file()
+                           and (d / "INSTALLER").read_text(encoding="utf-8").strip() == "conda"}
+            for egg in site.glob("*.egg-info"):
+                if key(egg) not in conda_dists:
+                    continue
+                say(f"Removing {egg.name}, a duplicate of the conda package's metadata "
+                    "that keeps uv from recognizing the installed version...")
+                try:
+                    if egg.is_dir():
+                        shutil.rmtree(egg)
+                    else:
+                        egg.unlink()
+                except OSError as err:
+                    say(f"Warning: could not remove {egg}: {err}")
+
+    def installed_qt(self):
+        """The Qt bindings (from QT_VARIANTS) installed in the environment."""
+        names = {normalize(d.stem.partition("-")[0])
+                 for site in self.site_packages() for d in site.glob("*.dist-info")}
+        return [q for q in QT_VARIANTS if normalize(q) in names]
+
+    def pip(self, *args, cwd=None, qt_guard=True):
+        """Run a pip command, with uv ("uv pip ...") when it is available.
+
+        With qt_guard, an installation adds no Qt binding to an environment
+        that already has one: a package that requires another binding (like
+        PyQt5 next to PySide6) uses the installed one through qtpy instead.
+        Two bindings in one environment load two Qt versions into one process
+        when different libraries import different bindings.
+        """
+        if not self._metadata_checked:
+            self._metadata_checked = True
+            self.remove_duplicate_conda_metadata()
         command, *rest = args
-        if command == "uninstall":
-            rest = [a for a in rest if a != "-y"]  # uv does not ask
-        return self.python_run(["-m", "uv", "pip", command, "--python", self.python, *rest],
-                               cwd=cwd or tempfile.gettempdir())
+        qt_before = self.installed_qt() if command == "install" else []
+        with tempfile.TemporaryDirectory() as tmp:
+            if not self.has_uv():
+                ok = self.pip_only(*args, cwd=cwd)
+            else:
+                if command == "uninstall":
+                    rest = [a for a in rest if a != "-y"]  # uv does not ask
+                if qt_guard and qt_before:
+                    # uv's overrides replace every requirement of a package; with a
+                    # marker that is never true, the package is never installed.
+                    overrides = Path(tmp) / "qt-overrides.txt"
+                    overrides.write_text("".join(f'{q} ; sys_platform == "never"\n'
+                                                 for q in QT_VARIANTS if q not in qt_before),
+                                         encoding="utf-8")
+                    rest = ["--overrides", overrides, *rest]
+                ok = self.python_run(["-m", "uv", "pip", command, "--python", self.python,
+                                      *rest], cwd=cwd or tempfile.gettempdir())
+        if qt_before:
+            added = [q for q in self.installed_qt() if q not in qt_before]
+            if added:
+                say(f"Warning: {', '.join(added)} was installed next to "
+                    f"{', '.join(qt_before)}. Libraries may now use different Qt bindings "
+                    "(qtpy prefers PyQt5 unless QT_API is set). Uninstall the one you do "
+                    "not want.")
+        return ok
 
     def installed(self):
         """Return {normalized name: info} for the installed Python packages."""
@@ -593,7 +666,7 @@ def install_qt(env):
         choice = "1"
     variant = QT_VARIANTS[int(choice) - 1]
     version = ask("Specific Qt version (leave empty for the latest)")
-    return env.pip("install", f"{variant}=={version}" if version else variant)
+    return env.pip("install", f"{variant}=={version}" if version else variant, qt_guard=False)
 
 
 def git(path, *args, quiet=False):
@@ -892,7 +965,7 @@ class Setup:
         for name in qt or []:
             if normalize(name) not in installed:
                 say(f"Installing {name}...")
-                if not env.pip("install", name):
+                if not env.pip("install", name, qt_guard=False):
                     failed.append(name)
         self.qt_asked.add(env.prefix)
         if ipython and "ipython" not in installed:
@@ -1162,6 +1235,49 @@ class Setup:
     def info(self, requested=None, interactive=True):
         self.require_environment(requested).sys_info()
 
+    def delete(self, requested=None, interactive=True):
+        """Delete several environments in one go (conda removes only one at a time)."""
+        heading("Delete environments")
+        envs = self.conda.environments()
+        if not envs:
+            say("No environments found (the conda base environment is never deleted).")
+            return
+        active = Path(os.environ["CONDA_PREFIX"]).resolve() \
+            if os.environ.get("CONDA_PREFIX") else None
+        for i, prefix in enumerate(envs, 1):
+            mark = "  (active in your terminal)" if prefix == active else ""
+            say(f"  {i:>2}) {prefix.name:<20} {prefix}{mark}")
+        default = ""
+        if requested:
+            prefix = self.conda.find_env(requested)
+            if prefix not in envs:
+                raise SetupError(f"Conda environment '{requested}' is not in the list above "
+                                 "(the base environment is never deleted).")
+            default = str(envs.index(prefix) + 1)
+        choice = ask("Environments to delete (e.g. 1 3 5-7, all; empty to cancel)", default)
+        if not choice:
+            return
+        indices = parse_selection(choice, len(envs))
+        if not indices:
+            raise SetupError(f"Invalid selection: {choice}")
+        selected = [envs[i] for i in indices]
+        say("These environments will be deleted:")
+        for prefix in selected:
+            say(f"  {prefix.name:<20} {prefix}")
+        if not ask_yes_no(f"Delete {len(selected)} environment(s)?", False):
+            say("Nothing deleted.")
+            return
+
+        failed = []
+        for prefix in selected:
+            say(f"Deleting {prefix}...")
+            if not self.conda.run(self.conda.conda, "env", "remove", "-p", prefix, "-y"):
+                failed.append(f"{prefix.name} (close programs that use it and try again)")
+            elif self.env and self.env.prefix == prefix:
+                self.env = None
+        self.conda.forget_envs()
+        report(failed, f"{len(selected)} environment(s) deleted.")
+
     # Menu --------------------------------------------------------------------
 
     def menu(self):
@@ -1177,6 +1293,7 @@ class Setup:
             ("Select an environment", self.select_environment),
             ("Create a new environment", self.create),
             ("Reinstall an environment (recreate it with the same packages)", self.reinstall),
+            ("Delete environments (several at once)", self.delete),
             ("Add development packages (local repositories or GitHub)", self.add),
             ("Update development packages", self.update),
             ("Remove development packages (back to the stable PyPI version)", self.remove),
@@ -1203,7 +1320,7 @@ class Setup:
                 say("\nCancelled.")
 
 
-ACTIONS = ["create", "reinstall", "add", "update", "remove", "refresh", "info"]
+ACTIONS = ["create", "reinstall", "delete", "add", "update", "remove", "refresh", "info"]
 
 
 def main(argv):
